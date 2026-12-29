@@ -48,7 +48,7 @@ def test_open_archive_rejects_undecodable_name(tmp_path):
     "integrity",
     [{"hash": 123, "blocks": []}, {"hash": None, "blocks": []}, 42],
 )
-def test_verify_rejects_malformed_integrity(tmp_path, integrity):
+def test_open_rejects_malformed_integrity(tmp_path, integrity):
     archive = tmp_path / "app.asar"
     _write_header_archive(
         archive,
@@ -57,7 +57,7 @@ def test_verify_rejects_malformed_integrity(tmp_path, integrity):
     with archive.open("ab") as stream:
         stream.write(b"data")
     with pytest.raises(AsarFormatError, match="integrity"):
-        open_archive(archive).read("a.txt", verify=True)
+        open_archive(archive)
 
 
 def test_read_unpacked_sidecar_not_directory(tmp_path):

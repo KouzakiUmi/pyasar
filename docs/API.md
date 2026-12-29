@@ -5,7 +5,7 @@ AsarArchive, AsarError, AsarFormatError, DEFAULT_UNPACK_EXTENSIONS,
 open_archive, extract, and pack. All path arguments accept a string or a
 pathlib-compatible path object.
 
-This reference describes version 0.1.0. Attributes or helpers beginning with an
+This reference describes version 0.2.0. Attributes or helpers beginning with an
 underscore are implementation details and are not part of the compatibility
 promise.
 
@@ -26,7 +26,11 @@ digits, JSON integers must fit Python's integer conversion limits, regular
 file sizes must be non-negative integers rather than booleans, entry names may
 not contain Windows drive-letter segments such as C:, nodes may not mix
 directory and link fields, symbolic link targets must be UTF-8 encodable, and
-the file table may nest at most 255 directory levels.
+the file table may nest at most 255 directory levels. Optional unpacked and
+executable flags must be booleans. A present integrity object must include
+string algorithm and hash fields, a finite positive numeric blockSize, and
+an array of string blocks. An unpacked file's optional offset, if present,
+must also be a valid decimal string.
 
 It raises FileNotFoundError or PermissionError for normal filesystem failures,
 and AsarFormatError when the archive has an invalid or truncated header or file
@@ -60,9 +64,11 @@ raises IsADirectoryError.
 The returned dictionary follows the raw ASAR schema. In particular, regular
 file offsets are strings and not integers. Do not mutate it.
 
-With follow_links=True, resolve file and directory links within the archive,
-including intermediate path components. Missing targets raise KeyError;
-cycles or excessive link expansion raise AsarFormatError. A resolved directory
+Intermediate directory links are always followed, even when follow_links is
+False (as in official ASAR 4.3.4). follow_links controls only the final
+component: False returns raw link metadata, True resolves the target. Missing
+targets raise KeyError; cycles or more than 40 link expansions raise
+AsarFormatError. A resolved directory
 still raises IsADirectoryError. Resolution does not consult filesystem links.
 
 ### read(name, verify=False, follow_links=False)
@@ -71,10 +77,11 @@ Returns the complete bytes of a regular file. Symbolic links cannot be read as
 files and raise OSError. The method applies the same name, missing-entry and
 directory rules as info.
 
-Pass follow_links=True to read a link's final regular-file target, including
-paths beneath directory links. For unpacked targets, the resolved archive name
-selects the sidecar file; its containment checks and optional hash verification
-still apply. The default continues to reject symbolic links.
+Intermediate directory links are followed by default. Pass follow_links=True
+to read a final symbolic link's regular-file target. For unpacked targets,
+the resolved archive name selects the sidecar file; its containment checks and
+optional hash verification still apply. The default rejects final symbolic
+links as regular files.
 
 For packed files, size bytes are read at base_offset plus the declared offset.
 For unpacked files, bytes are read from the sibling directory whose name is the
@@ -90,9 +97,9 @@ not a directory raises NotADirectoryError on every platform.
 
 When verify is false, no digest is calculated. When it is true and the node
 carries an integrity hash, the complete content is hashed with SHA-256 and
-compared to that value. A mismatch raises AsarError; a malformed integrity
-field, including a hash key whose value is null or not a string, raises
-AsarFormatError. Archives without that metadata still read successfully;
+compared to that value. A mismatch raises AsarError; unsupported integrity
+algorithms raise AsarFormatError when verification is requested. Malformed
+integrity metadata is already rejected by open_archive. Archives without that metadata still read successfully;
 verify is therefore not an authenticity mechanism.
 
 ### extract(destination, verify=False)
@@ -129,7 +136,7 @@ method. It returns None and raises the same exceptions as those two operations.
 Frozen set containing .node. It is the default value used by pack. Pass an empty
 set to pack to keep native modules inside the ASAR.
 
-## pack(source, destination, unpack_extensions=DEFAULT_UNPACK_EXTENSIONS, filter=None, unpack=None)
+## pack(source, destination, unpack_extensions=DEFAULT_UNPACK_EXTENSIONS, filter=None, unpack=None, unpack_dir=None)
 
 Creates a modern Electron-compatible ASAR from the source directory and returns
 None. source must be an existing directory or NotADirectoryError is raised.
@@ -138,7 +145,10 @@ atomic publishing operation.
 
 Regular files are recursively added in lexicographic path order. The writer
 creates Electron-compatible whole-file and 4 MiB block SHA-256 integrity
-metadata for each file. Files with a lowercase suffix present in
+metadata for each file. Identical packed contents (size and SHA-256) share
+one payload offset; entry metadata is independent, and unpacked files are
+not deduplicated. All source files, including duplicates, are checked again
+while writing for size or content changes. Files with a lowercase suffix present in
 unpack_extensions are copied to a sidecar at destination.asar.unpacked and
 marked unpacked.
 
@@ -146,7 +156,12 @@ The optional unpack callback receives a source-relative Path for each included
 regular file or link. Its boolean result replaces the extension rule. For
 example, unpack=lambda p: p.parts[0] == "native" selects every file/link below
 native while keeping files elsewhere packed, even when their suffixes match.
-Directories are not passed to this callback; select their descendants by path.
+Directories are not passed to this callback. The optional unpack_dir callback
+instead receives included real directories as relative Paths. When it returns
+true the directory and all included descendants are unpacked regardless of
+the leaf callback or extensions. Directory nodes carry unpacked: true and the
+sidecar includes empty selected directories. A filtered-out directory is not
+passed to unpack_dir; filter still does not prune descendant traversal.
 
 Selected links are recreated as relative links in the sidecar and marked
 unpacked. Links to unpacked regular files are also mirrored automatically so

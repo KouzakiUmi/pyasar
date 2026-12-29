@@ -49,8 +49,11 @@ def test_read_links_and_directory_aliases(tmp_path, monkeypatch, unpacked):
     opened = open_archive(archive)
     assert opened.read("alias/data.txt", follow_links=True, verify=True) == b"data"
     assert opened.info("alias/data.txt", follow_links=True) == opened.info("folder/data.txt")
-    with pytest.raises(KeyError):
-        opened.read("alias/data.txt")
+    assert opened.read("alias/data.txt", verify=True) == b"data"
+    assert opened.info("alias/data.txt") == opened.info("folder/data.txt")
+    assert opened.info("alias") == {"link": "folder"}
+    with pytest.raises(OSError):
+        opened.read("alias")
     with pytest.raises(IsADirectoryError):
         opened.read("alias", follow_links=True)
 
