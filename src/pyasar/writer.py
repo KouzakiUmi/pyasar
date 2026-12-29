@@ -228,12 +228,14 @@ def pack(
     unpack_extensions: frozenset[str] | set[str] = DEFAULT_UNPACK_EXTENSIONS,
     filter: Callable[[Path], bool] | None = None,
     unpack: Callable[[Path], bool] | None = None,
+    unpack_dir: Callable[[Path], bool] | None = None,
 ) -> None:
     """Pack a directory into an Electron-compatible ASAR archive.
 
     Matching extension files are copied to the sibling unpacked directory.
     When provided, unpack(relative_path) replaces extension selection for
-    each included regular file and link. Use path.parts to select subtrees.
+    each included regular file and link. Use unpack_dir(relative_path) to
+    select entire directories, including empty ones, and their descendants.
 
     Exclusion of the destination from the source tree is path-based: the
     destination must not share a file object (hard link) with a source
@@ -255,7 +257,10 @@ def pack(
         raise ValueError("unpacked destination must not contain the source directory")
     _clean_unpack_root(unpack_root)
     files: dict[str, object] = {}
-    payloads: list[tuple[Path, int, str]] = []
+    # Every packed source is rechecked, including duplicates; only the first
+    # copy of identical content is written to the payload.
+    payloads: list[tuple[Path, int, str, bool]] = []
+    content_offsets: dict[tuple[int, str], str] = {}
     links: list[tuple[Path, dict[str, Any], bool]] = []
     # Folded names already seen per directory, to catch entries that would
     # collide on case-insensitive or Unicode-normalizing volumes.
@@ -295,8 +300,11 @@ def pack(
                     f"entry {part!r} collides with {original!r} on "
                     f"case-insensitive filesystems: {relative}"
                 )
+        inherited_unpack = False
         for part in parts[:-1]:
             child = cursor.setdefault(part, {"files": {}})
+            if child.get("unpacked") is True:
+                inherited_unpack = True
             child_files = child.get("files")
             if not isinstance(child_files, dict):
                 raise ValueError(
@@ -326,9 +334,13 @@ def pack(
             selected = bool(unpack(relative)) if unpack is not None else (
                 item.suffix.lower() in unpack_extensions
             )
-            links.append((relative, node, selected))
+            links.append((relative, node, selected or inherited_unpack))
         elif item.is_dir():
-            cursor.setdefault(parts[-1], {"files": {}})
+            directory = cursor.setdefault(parts[-1], {"files": {}})
+            selected_dir = bool(unpack_dir(relative)) if unpack_dir is not None else False
+            if inherited_unpack or selected_dir:
+                directory["unpacked"] = True
+                (unpack_root / relative).mkdir(parents=True, exist_ok=True)
         elif item.is_file():
             item_stat = item.stat()
             size, unpacked = (
@@ -337,6 +349,7 @@ def pack(
                     item.suffix.lower() in unpack_extensions
                 ),
             )
+            unpacked = unpacked or inherited_unpack
             if not large_files_supported and size > _FAT_MAX_FILE_SIZE:
                 raise ValueError(
                     f"destination volume cannot hold a {size}-byte file: {relative}"
@@ -368,9 +381,15 @@ def pack(
                         f"source file changed content while packing: {relative}"
                     )
             else:
-                node["offset"] = str(offset)
-                payloads.append((item, size, expected_hash))
-                offset += size
+                content_key = (size, expected_hash)
+                shared_offset = content_offsets.get(content_key)
+                unique = shared_offset is None
+                if unique:
+                    shared_offset = str(offset)
+                    content_offsets[content_key] = shared_offset
+                    offset += size
+                node["offset"] = shared_offset
+                payloads.append((item, size, expected_hash, unique))
             cursor[parts[-1]] = node
         else:
             warnings.warn(
@@ -427,11 +446,11 @@ def pack(
     with output.open("wb") as stream:
         stream.write(_pickle(len(header_pickle)))
         stream.write(header_pickle)
-        for payload, payload_size, expected_hash in payloads:
-            # Copy exactly the recorded size and hash the bytes actually
-            # written: content that changed after the header pass, even to
-            # same-size bytes, would otherwise produce an archive that
-            # fails its own integrity verification.
+        for payload, payload_size, expected_hash, unique in payloads:
+            # Check exactly the recorded size and hash the bytes, including
+            # duplicate sources which share an already-written offset.
+            # Reject sources changed after the header pass, even if their
+            # size is unchanged.
             digest = hashlib.sha256()
             with payload.open("rb") as source_stream:
                 remaining = payload_size
@@ -441,7 +460,8 @@ def pack(
                         raise ValueError(
                             f"source file shrank while packing: {payload}"
                         )
-                    stream.write(chunk)
+                    if unique:
+                        stream.write(chunk)
                     digest.update(chunk)
                     remaining -= len(chunk)
                 if source_stream.read(1):

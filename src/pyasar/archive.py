@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import struct
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from typing import Any, Iterator
 
 MAX_HEADER_SIZE = 50 * 1024 * 1024
 MAX_TREE_DEPTH = 255
+MAX_SYMLINK_DEPTH = 40
 MAX_OFFSET_DIGITS = 20
 
 
@@ -127,6 +129,32 @@ def _windows_filesystem_parts(name: str) -> tuple[str, ...]:
     return parts
 
 
+def _validate_optional_metadata(node: dict[str, Any], name: str) -> None:
+    """Validate known optional fields without requiring integrity metadata."""
+    for field in ("unpacked", "executable"):
+        if field in node and not isinstance(node[field], bool):
+            raise AsarFormatError(f"{name!r}.{field} must be a boolean")
+    if "integrity" not in node:
+        return
+    integrity = node["integrity"]
+    if not isinstance(integrity, dict):
+        raise AsarFormatError(f"invalid integrity object: {name}")
+    for field in ("algorithm", "hash"):
+        if not isinstance(integrity.get(field), str):
+            raise AsarFormatError(f"invalid integrity.{field}: {name}")
+    block_size = integrity.get("blockSize")
+    if (
+        isinstance(block_size, bool)
+        or not isinstance(block_size, (float, int))
+        or not math.isfinite(block_size)
+        or block_size <= 0
+    ):
+        raise AsarFormatError(f"invalid integrity.blockSize: {name}")
+    blocks = integrity.get("blocks")
+    if not isinstance(blocks, list) or not all(isinstance(block, str) for block in blocks):
+        raise AsarFormatError(f"invalid integrity.blocks: {name}")
+
+
 def _walk(
     files: dict[str, Any], prefix: str = "", depth: int = 0
 ) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -137,6 +165,7 @@ def _walk(
             raise AsarFormatError("file table contains an invalid entry")
         _validate_entry_name(name)
         full_name = f"{prefix}/{name}" if prefix else name
+        _validate_optional_metadata(node, full_name)
         if "files" in node:
             children = node["files"]
             # An explicit files key, including null, must hold an object.
@@ -195,7 +224,7 @@ class AsarArchive:
     def _resolve(self, name: str, follow_links: bool) -> tuple[str, dict[str, Any]]:
         parts = _parts(name)
         seen: set[tuple[str, ...]] = set()
-        for _ in range(MAX_TREE_DEPTH + 1):
+        for _ in range(MAX_SYMLINK_DEPTH + 1):
             if parts in seen:
                 raise AsarFormatError(f"circular symbolic link: {name}")
             seen.add(parts)
@@ -205,7 +234,7 @@ class AsarArchive:
                 if part not in children:
                     raise KeyError(name)
                 node = children[part]
-                if follow_links and "link" in node:
+                if "link" in node and (follow_links or index < len(parts) - 1):
                     parts = _parts(node["link"]) + parts[index + 1 :]
                     break
             else:
@@ -253,18 +282,13 @@ class AsarArchive:
                 data = stream.read(size)
         if len(data) != size:
             raise EOFError(f"truncated ASAR payload: {name}")
-        if verify:
-            integrity = node.get("integrity", {})
-            if not isinstance(integrity, dict):
-                raise AsarFormatError(f"invalid integrity metadata: {name}")
-            if "hash" in integrity:
-                # A present hash key must hold a string: an explicit null is
-                # malformed metadata, not the absence of metadata.
-                expected = integrity["hash"]
-                if not isinstance(expected, str):
-                    raise AsarFormatError(f"invalid integrity hash: {name}")
-                if hashlib.sha256(data).hexdigest() != expected:
-                    raise AsarError(f"integrity check failed: {name}")
+        if verify and "integrity" in node:
+            _validate_optional_metadata(node, name)
+            integrity = node["integrity"]
+            if integrity["algorithm"] != "SHA256":
+                raise AsarFormatError(f"unsupported integrity algorithm: {name}")
+            if hashlib.sha256(data).hexdigest() != integrity["hash"]:
+                raise AsarError(f"integrity check failed: {name}")
         return data
 
     def _link_is_directory(self, name: str) -> bool:
@@ -324,6 +348,7 @@ def open_archive(path: str | os.PathLike[str]) -> AsarArchive:
     archive_path = Path(path).resolve()
     header, base_offset = _read_header(archive_path)
     length = archive_path.stat().st_size
+    _validate_optional_metadata(header, "/")
     for _, node in _walk(header["files"]):
         if "link" in node:
             if not isinstance(node["link"], str):
@@ -335,6 +360,8 @@ def open_archive(path: str | os.PathLike[str]) -> AsarArchive:
             continue
         if node.get("unpacked") is True:
             _file_size(node)
+            if "offset" in node:
+                _file_offset(node)
             continue
         offset, size = _file_offset(node), _file_size(node)
         if base_offset + offset + size > length:

@@ -1,6 +1,6 @@
 # ASAR format and compatibility
 
-pyasar version 0.1.0 supports the current Electron Pickle-framed JSON ASAR
+pyasar supports the current Electron Pickle-framed JSON ASAR
 format. It intentionally does not read legacy Chromium header variants.
 
 ## Byte layout
@@ -32,24 +32,30 @@ An unpacked link also has unpacked set to true and a relative filesystem link
 in the sidecar. pyasar requires its target to be present there; selected
 directory links require all descendant leaves to be unpacked. The unpack
 callback selects files and links by relative path, independently of suffixes.
+The unpack_dir callback marks directories and their descendants unpacked,
+including directory-level flags.
 
-The link string is archive-root-relative. info/read can resolve file links,
-directory links and chains with follow_links=True; the default retains raw
-link metadata and refuses to read links. Resolution detects cycles and limits
-link expansion. Unpacked reads use the resolved target's sidecar path.
+The link string is archive-root-relative. info/read always resolve intermediate
+directory links; follow_links controls only whether to resolve the final
+component. The default retains final link metadata and refuses to read a
+final link as a regular file. Resolution detects cycles and caps expansion
+at 40 links. Unpacked reads use the resolved target's sidecar path.
 
 pyasar writes integrity metadata with algorithm SHA256, a whole-file hash, a
 4 MiB blockSize and one hash per block. Empty files have one hash for the empty
-block, matching current Electron ASAR tooling. The reader only uses
-integrity.hash when verification is requested; it does not currently verify
-block hashes individually.
+block, matching current Electron ASAR tooling. Optional integrity objects
+and flags are structurally validated at open time; missing integrity metadata
+remains supported. When verification is requested, the reader verifies the
+whole-file SHA-256 hash, not individual block hashes.
 
 ## Interoperability boundary
 
 The layout follows the format used by Electron ASAR tooling. Compatibility is
 tested with pyasar round trips and bidirectional integration against official
-@electron/asar 4.3.0. The integration test covers packed and unpacked files,
-Unicode names, empty directories, and SHA-256 blocks at the 4 MiB boundary.
+@electron/asar 4.3.4. The integration tests cover packed and unpacked files,
+duplicate contents, directory-link chains, directory unpack flags, POSIX
+executable flags, Unicode names, empty directories, and SHA-256 blocks at the
+4 MiB boundary.
 POSIX compatibility tests also check that official extractFile and extractAll
 can consume pyasar's unpacked symbolic links.
 To run it, install @electron/asar outside this project, set
@@ -59,9 +65,9 @@ Node.js available on PATH. Without that variable the integration test is skipped
 pyasar additionally restricts sidecar filesystem links and preserves symbolic
 links on Windows. These are intentional API differences from the official tool.
 
-Newer @electron/asar releases may deduplicate identical file contents, so
-several entries can share one offset; pyasar reads such archives normally but
-never writes them that way. The official writer refuses individual files larger
+Since @electron/asar 4.3.0 the official writer deduplicates identical packed
+file contents. pyasar now both reads and writes shared offsets, deduplicating
+by size and SHA-256. Unpacked files remain independent. The official writer refuses individual files larger
 than 4 GiB; pyasar packs them when the destination volume supports them (on
 FAT-family volumes, oversized single files and oversized archives are rejected
 up front), and the decimal-string offset format stays valid, but such archives
