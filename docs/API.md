@@ -5,7 +5,7 @@ AsarArchive, AsarError, AsarFormatError, DEFAULT_UNPACK_EXTENSIONS,
 open_archive, extract, and pack. All path arguments accept a string or a
 pathlib-compatible path object.
 
-This reference describes version 0.1.0. Attributes or helpers beginning with an
+This reference describes version 0.2.0. Attributes or helpers beginning with an
 underscore are implementation details and are not part of the compatibility
 promise.
 
